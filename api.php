@@ -29,12 +29,16 @@ $start = microtime(true);
 require_once __DIR__ . '/handlers.php';
 $pdo = require __DIR__ . '/db.php';
 
-// Безпечно зчитуємо HTTP-метод і параметри маршрутизації з URL
+// Зчитуємо HTTP-метод і перевіряємо типи параметрів маршрутизації
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $resource = is_string($_GET['resource'] ?? null) ? trim($_GET['resource']) : '';
 $id = $_GET['id'] ?? null;
-$action = is_string($_GET['action'] ?? null) ? trim($_GET['action']) : '';
-$groupFilter = is_string($_GET['group_name'] ?? null) ? trim($_GET['group_name']) : null;
+
+$rawAction = $_GET['action'] ?? null;
+if ($rawAction !== null && !is_string($rawAction)) {
+    sendError('Параметр action має бути рядком.', 400);
+}
+$action = $rawAction !== null ? trim($rawAction) : '';
 
 if ($resource !== 'students') {
     sendError('Невідомий ресурс.', 404);
@@ -49,11 +53,13 @@ if ($method !== 'GET' && $method !== 'POST') {
 if ($method === 'GET') {
     if ($action === 'top') {
         $result = getTopStudent($pdo);
-    } elseif ($action !== '') {
+    } elseif ($action === 'update') {
         header('Allow: POST');
-        sendError('Метод GET не підтримується для цієї дії. Використовуйте POST.', 405);
+        sendError('Метод GET не підтримується для дії update. Використовуйте POST.', 405);
+    } elseif ($action !== '') {
+        sendError('Невідоме значення параметра action.', 400);
     } elseif ($id === null) {
-        $result = listStudents($pdo, $groupFilter);
+        $result = listStudents($pdo, $_GET['group_name'] ?? null);
     } else {
         $result = getStudent($pdo, $id);
     }

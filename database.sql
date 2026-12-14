@@ -10,8 +10,7 @@ USE practicum7;
 
 DROP TABLE IF EXISTS students;
 
--- Таблиця students (Варіант №11) НА СТАРТІ БЕЗ ІНДЕКСУ на group_name
--- Індекс будемо створювати на Кроці 4 після першого EXPLAIN
+-- Таблиця students (Варіант №11); індекс на group_name додається в кінці скрипта (Крок 4)
 CREATE TABLE students (
   id INT AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(150) NOT NULL,

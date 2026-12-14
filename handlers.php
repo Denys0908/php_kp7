@@ -20,29 +20,51 @@ function getCacheFilePath(string $key): string
     return sys_get_temp_dir() . DIRECTORY_SEPARATOR . CACHE_FILE_PREFIX . md5($key) . '.json';
 }
 
+// Видаляє прострочені кеш-файли, щоб тимчасова директорія не накопичувала сміття
+function cachePruneExpired(int $ttlSeconds = CACHE_TTL_SECONDS): void
+{
+    $pattern = sys_get_temp_dir() . DIRECTORY_SEPARATOR . CACHE_FILE_PREFIX . '*.json';
+    $files = glob($pattern);
+
+    if (is_array($files)) {
+        $now = time();
+        foreach ($files as $file) {
+            if (is_file($file) && ($now - filemtime($file)) >= $ttlSeconds) {
+                @unlink($file);
+            }
+        }
+    }
+}
+
 // Зчитує дані з файлового кешу, якщо файл існує і не перевищив TTL
 function cacheGet(string $key, int $ttlSeconds = CACHE_TTL_SECONDS, bool &$found = false): mixed
 {
     $file = getCacheFilePath($key);
     $found = false;
 
-    if (is_file($file) && (time() - filemtime($file)) < $ttlSeconds) {
-        $raw = file_get_contents($file);
-        if ($raw !== false) {
-            $decoded = json_decode($raw, true);
-            if (json_last_error() === JSON_ERROR_NONE) {
-                $found = true;
-                return $decoded;
+    if (is_file($file)) {
+        if ((time() - filemtime($file)) < $ttlSeconds) {
+            $raw = file_get_contents($file);
+            if ($raw !== false) {
+                $decoded = json_decode($raw, true);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    $found = true;
+                    return $decoded;
+                }
             }
+        } else {
+            // Прострочений файл одразу прибираємо
+            @unlink($file);
         }
     }
 
     return null;
 }
 
-// Зберігає дані у файловий кеш у форматі JSON
+// Зберігає дані у файловий кеш у форматі JSON (із попереднім прибиранням прострочених файлів)
 function cacheSet(string $key, mixed $value): void
 {
+    cachePruneExpired();
     $file = getCacheFilePath($key);
     file_put_contents($file, json_encode($value, JSON_UNESCAPED_UNICODE), LOCK_EX);
 }
@@ -56,7 +78,7 @@ function cacheClear(): void
     if (is_array($files)) {
         foreach ($files as $file) {
             if (is_file($file)) {
-                unlink($file);
+                @unlink($file);
             }
         }
     }
@@ -104,14 +126,67 @@ function getRequestData(): array
     return $_POST;
 }
 
+// Валідація необов'язкового параметра group_name (тип, UTF-8, довжина до 30 символів)
+function validateOptionalGroupName(mixed $rawGroup): ?string
+{
+    if ($rawGroup === null) {
+        return null;
+    }
+
+    if (!is_string($rawGroup)) {
+        sendError('Поле group_name має бути рядком.', 400);
+    }
+
+    if (!mb_check_encoding($rawGroup, 'UTF-8')) {
+        sendError('Поле group_name містить некоректне кодування UTF-8.', 400);
+    }
+
+    $groupName = trim($rawGroup);
+    if ($groupName === '') {
+        return null;
+    }
+
+    if (mb_strlen($groupName, 'UTF-8') > 30) {
+        sendError('Поле group_name не може перевищувати 30 символів.', 400);
+    }
+
+    return $groupName;
+}
+
+// Перевірка середнього балу: лише звичайний десятковий запис у межах 0..100 (без "1e1", "+50" тощо)
+function parseAverageGrade(mixed $gradeInput): ?float
+{
+    if (!is_int($gradeInput) && !is_float($gradeInput) && !is_string($gradeInput)) {
+        return null;
+    }
+
+    $raw = trim((string) $gradeInput);
+    if ($raw === '' || !mb_check_encoding($raw, 'UTF-8')) {
+        return null;
+    }
+
+    $normalized = str_replace(',', '.', $raw);
+    if (preg_match('/^\d+(?:\.\d+)?$/', $normalized) !== 1) {
+        return null;
+    }
+
+    $value = (float) $normalized;
+    if ($value < 0 || $value > 100) {
+        return null;
+    }
+
+    return round($value, 2);
+}
+
 // Крок 6 методички (Варіант №11): кешований пошук студента з найвищим балом (TTL 60 с)
+// Порожні (неіснуючі) групи не кешуються, щоб не створювати зайві файли в temp
 function topStudent(PDO $pdo, ?string $groupName = null): ?array
 {
     global $cacheStatus;
 
     $cacheKey = ($groupName === null || $groupName === '')
         ? 'all'
-        : 'group_' . $groupName;
+        : 'group_' . mb_strtolower($groupName, 'UTF-8');
 
     $found = false;
     $cached = cacheGet($cacheKey, CACHE_TTL_SECONDS, $found);
@@ -145,16 +220,22 @@ function topStudent(PDO $pdo, ?string $groupName = null): ?array
     $student = $stmt->fetch();
     $result = $student === false ? null : $student;
 
-    cacheSet($cacheKey, $result);
+    // Не зберігаємо null у кеш, щоб довільні неіснуючі групи не плодили кеш-файли
+    if ($result !== null) {
+        cacheSet($cacheKey, $result);
+    }
+
     return $result;
 }
 
 // Крок 5 методички: оптимізований GET /api.php?resource=students[&group_name=...]
 // Замість N+1 запитів у циклі виконується один агрегатний запит із GROUP BY group_name
-function listStudents(PDO $pdo, ?string $groupFilter = null): array
+function listStudents(PDO $pdo, mixed $rawGroupFilter = null): array
 {
+    $groupFilter = validateOptionalGroupName($rawGroupFilter);
+
     try {
-        if ($groupFilter !== null && $groupFilter !== '') {
+        if ($groupFilter !== null) {
             $stmt = dbExecute(
                 $pdo,
                 'SELECT id, name, group_name, average_grade
@@ -190,15 +271,22 @@ function listStudents(PDO $pdo, ?string $groupFilter = null): array
         }
 
         $students = $stmt->fetchAll();
-        $groupAverages = $avgStmt->fetchAll(PDO::FETCH_KEY_PAIR);
+        $rawAverages = $avgStmt->fetchAll(PDO::FETCH_KEY_PAIR);
+
+        // Нормалізуємо ключі груп у нижній регістр, щоб відповідати колації utf8mb4_unicode_ci
+        $groupAverages = [];
+        foreach ($rawAverages as $grp => $avg) {
+            $groupAverages[mb_strtolower((string) $grp, 'UTF-8')] = $avg;
+        }
 
         foreach ($students as &$student) {
-            $student['group_average'] = $groupAverages[$student['group_name']] ?? null;
+            $groupKey = mb_strtolower((string) $student['group_name'], 'UTF-8');
+            $student['group_average'] = $groupAverages[$groupKey] ?? null;
         }
         unset($student);
 
-        // Найкращий студент повертається з файлового кешу (HIT = 0 SQL-запитів)
-        $best = topStudent($pdo, $groupFilter);
+        // Якщо студентів не знайдено — не звертаємося до БД і не створюємо кеш-файл
+        $best = empty($students) ? null : topStudent($pdo, $groupFilter);
 
         return [
             'status' => 200,
@@ -247,32 +335,47 @@ function createStudent(PDO $pdo): array
 {
     $input = getRequestData();
 
-    $name = isset($input['name']) && is_string($input['name']) ? trim($input['name']) : '';
-    $groupName = isset($input['group_name']) && is_string($input['group_name']) ? trim($input['group_name']) : '';
+    $rawName = $input['name'] ?? null;
+    $rawGroup = $input['group_name'] ?? null;
     $gradeInput = $input['average_grade'] ?? null;
-    $gradeRaw = (is_int($gradeInput) || is_float($gradeInput) || is_string($gradeInput))
-        ? trim((string) $gradeInput)
-        : '';
-    $normalizedGrade = str_replace(',', '.', $gradeRaw);
 
     $errors = [];
+    $name = '';
+    $groupName = '';
 
-    if ($name === '') {
-        $errors[] = "Поле name є обов'язковим.";
-    } elseif (mb_strlen($name, 'UTF-8') > 150) {
-        $errors[] = 'Поле name не може перевищувати 150 символів.';
+    if (!is_string($rawName)) {
+        $errors[] = "Поле name є обов'язковим і має бути рядком.";
+    } elseif (!mb_check_encoding($rawName, 'UTF-8')) {
+        $errors[] = 'Поле name містить некоректне кодування UTF-8.';
+    } else {
+        $name = trim($rawName);
+        if ($name === '') {
+            $errors[] = "Поле name є обов'язковим.";
+        } elseif (mb_strlen($name, 'UTF-8') > 150) {
+            $errors[] = 'Поле name не може перевищувати 150 символів.';
+        }
     }
 
-    if ($groupName === '') {
-        $errors[] = "Поле group_name є обов'язковим.";
-    } elseif (mb_strlen($groupName, 'UTF-8') > 30) {
-        $errors[] = 'Поле group_name не може перевищувати 30 символів.';
+    if (!is_string($rawGroup)) {
+        $errors[] = "Поле group_name є обов'язковим і має бути рядком.";
+    } elseif (!mb_check_encoding($rawGroup, 'UTF-8')) {
+        $errors[] = 'Поле group_name містить некоректне кодування UTF-8.';
+    } else {
+        $groupName = trim($rawGroup);
+        if ($groupName === '') {
+            $errors[] = "Поле group_name є обов'язковим.";
+        } elseif (mb_strlen($groupName, 'UTF-8') > 30) {
+            $errors[] = 'Поле group_name не може перевищувати 30 символів.';
+        }
     }
 
-    if ($normalizedGrade === '') {
+    $gradeEmpty = $gradeInput === null || (is_string($gradeInput) && trim($gradeInput) === '');
+    $parsedGrade = $gradeEmpty ? null : parseAverageGrade($gradeInput);
+
+    if ($gradeEmpty) {
         $errors[] = "Поле average_grade є обов'язковим.";
-    } elseif (!is_numeric($normalizedGrade) || (float) $normalizedGrade < 0 || (float) $normalizedGrade > 100) {
-        $errors[] = 'Поле average_grade має бути числом у межах від 0 до 100.';
+    } elseif ($parsedGrade === null) {
+        $errors[] = 'Поле average_grade має бути десятковим числом у межах від 0 до 100.';
     }
 
     if (!empty($errors)) {
@@ -287,7 +390,7 @@ function createStudent(PDO $pdo): array
             [
                 ':name' => $name,
                 ':group_name' => $groupName,
-                ':average_grade' => round((float) $normalizedGrade, 2),
+                ':average_grade' => $parsedGrade,
             ]
         );
 
@@ -324,14 +427,9 @@ function updateStudentGrade(PDO $pdo, mixed $rawId): array
         sendError('Поле id має бути цілим додатним числом.', 400);
     }
 
-    $gradeInput = $input['average_grade'] ?? null;
-    $gradeRaw = (is_int($gradeInput) || is_float($gradeInput) || is_string($gradeInput))
-        ? trim((string) $gradeInput)
-        : '';
-    $normalizedGrade = str_replace(',', '.', $gradeRaw);
-
-    if ($normalizedGrade === '' || !is_numeric($normalizedGrade) || (float) $normalizedGrade < 0 || (float) $normalizedGrade > 100) {
-        sendError('Поле average_grade має бути числом у межах від 0 до 100.', 400);
+    $parsedGrade = parseAverageGrade($input['average_grade'] ?? null);
+    if ($parsedGrade === null) {
+        sendError('Поле average_grade має бути десятковим числом у межах від 0 до 100.', 400);
     }
 
     try {
@@ -348,7 +446,7 @@ function updateStudentGrade(PDO $pdo, mixed $rawId): array
             $pdo,
             'UPDATE students SET average_grade = :average_grade WHERE id = :id',
             [
-                ':average_grade' => round((float) $normalizedGrade, 2),
+                ':average_grade' => $parsedGrade,
                 ':id' => $id,
             ]
         );
@@ -374,21 +472,13 @@ function getTopStudent(PDO $pdo): array
 {
     $input = getRequestData();
     $rawGroup = $input['group_name'] ?? $_GET['group_name'] ?? null;
-
-    if ($rawGroup !== null && !is_string($rawGroup)) {
-        sendError('Поле group_name має бути рядком.', 400);
-    }
-
-    $groupName = $rawGroup !== null ? trim($rawGroup) : '';
-    if (mb_strlen($groupName, 'UTF-8') > 30) {
-        sendError('Поле group_name не може перевищувати 30 символів.', 400);
-    }
+    $groupName = validateOptionalGroupName($rawGroup);
 
     try {
-        $best = topStudent($pdo, $groupName !== '' ? $groupName : null);
+        $best = topStudent($pdo, $groupName);
 
         if ($best === null) {
-            $msg = $groupName !== ''
+            $msg = $groupName !== null
                 ? "Студентів у групі «{$groupName}» не знайдено."
                 : 'У таблиці немає жодного студента.';
             sendError($msg, 404);
